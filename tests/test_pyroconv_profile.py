@@ -541,26 +541,69 @@ def test_fetch_icon_eu_builds_expected_urls(monkeypatch, tmp_path):
 
     calls = []
 
-    def fake_urlretrieve(url, *a, **k):
+    def fake_urlretrieve(url, filename=None, *a, **k):
         calls.append(url)
-        p = tmp_path / "raw.bz2"
-        import bz2
-        p.write_bytes(bz2.compress(b"x"))
-        return str(p), None
+        with open(filename, "wb") as f:
+            f.write(b"x")
+        return filename, None
 
-    monkeypatch.setattr(atm.urllib.request if hasattr(atm, "urllib") else __import__(
-        "urllib.request", fromlist=["request"]), "urlretrieve", fake_urlretrieve, raising=False)
     import urllib.request as ur
     monkeypatch.setattr(ur, "urlretrieve", fake_urlretrieve)
 
-    out = atm.fetch_icon_eu(datetime(2026, 7, 14), run=0, step=12,
+    out = atm.fetch_icon_eu(datetime(2026, 7, 14), run=6, step=12,
                             cache_dir=str(tmp_path), levels=(74, 73))
-    # model levels for 5 vars x 2 levels, HHL for 74,73,75, 5 surface, FR_LAND
-    assert f"{atm.ICON_EU_BASE}/00/t/" in "".join(c for c in calls if "_74_T." in c)
-    assert any("model-level_2026071400_012_74_T.grib2.bz2" in c for c in calls)
-    assert any("time-invariant_2026071400_75_HHL.grib2.bz2" in c for c in calls)
-    assert any(c.endswith("FR_LAND.grib2.bz2") for c in calls)
+    base, run = atm.ICON_EU_BASE, "r/2026-07-14T06%3A00/s"
+    # DWD v1 tree: model levels, HHL half levels (incl. 75), single-level, time-invariant
+    assert f"{base}/T/lvt1/150/lv1/74/{run}/PT012H00M.grib2" in calls
+    assert f"{base}/QV/lvt1/150/lv1/73/{run}/PT012H00M.grib2" in calls
+    assert f"{base}/HHL/lvt1/150/lv1/75/{run}/PT000H00M.grib2" in calls
+    assert f"{base}/T_2M/{run}/PT012H00M.grib2" in calls
+    for const in ("FR_LAND", "CLAT", "CLON"):
+        assert f"{base}/{const}/{run}/PT000H00M.grib2" in calls
+    assert len(calls) == 5 * 2 + 3 + 5 + 3
     assert out["T74"].endswith("T74.grib2") and out["HHL75"].endswith("HHL75.grib2")
+    assert out["CLAT"].endswith("CLAT.grib2")
+    assert not list(tmp_path.glob("*.part"))                # downloads land atomically
+    # cached files are not fetched again
+    calls.clear()
+    atm.fetch_icon_eu(datetime(2026, 7, 14), run=6, step=12,
+                      cache_dir=str(tmp_path), levels=(74, 73))
+    assert calls == []
+
+
+def test_regular_axes_for_bbox_sit_on_the_old_dwd_grid():
+    """Nodes land on 29.5 + k*0.0625 / -23.5 + k*0.0625 and the bbox edges are inclusive."""
+    from pyflam_gui.core import pyroconv as pc
+    lat, lon = pc.regular_axes_for_bbox((44.0, 10.0, 43.0, 11.0))
+    assert lat[0] == pytest.approx(43.0) and lat[-1] == pytest.approx(44.0)
+    assert lon[0] == pytest.approx(10.0) and lon[-1] == pytest.approx(11.0)
+    assert len(lat) == 17 and len(lon) == 17
+    assert np.all(np.diff(lat) > 0)
+    k = (lat - 29.5) / 0.0625
+    assert np.allclose(k, np.round(k))
+
+
+def test_unstructured_nearest_index_and_remap():
+    """Each regular node picks its closest scattered cell; nodes off the domain go nan."""
+    from pyflam_gui.core import pyroconv as pc
+    rng = np.random.default_rng(0)
+    clat = rng.uniform(42.0, 45.0, 4000)
+    clon = rng.uniform(9.0, 12.0, 4000)
+    vals = clat * 100 + clon                                 # identifies the cell
+    lat = np.array([43.0, 44.0, 50.0])                       # 50 N is outside the cells
+    lon = np.array([10.0, 11.0])
+    idx = pc.unstructured_nearest_index(clat, clon, lat, lon, max_dist_deg=0.125)
+    out = pc._remap(vals, idx)
+    assert out.shape == (3, 2)
+    assert np.isnan(out[2]).all() and (idx[2] == -1).all()
+    for i in range(2):
+        for j in range(2):
+            d = (clat - lat[i]) ** 2 + ((clon - lon[j]) * np.cos(np.radians(lat[i]))) ** 2
+            assert idx[i, j] == np.argmin(d)
+    # radians input (some DWD products) gives the same answer
+    idx_r = pc.unstructured_nearest_index(np.radians(clat), np.radians(clon), lat, lon,
+                                          max_dist_deg=0.125)
+    assert np.array_equal(idx_r, idx)
 
 
 # --- the continuous score ------------------------------------------------------

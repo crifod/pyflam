@@ -3403,7 +3403,15 @@ def fetch_icon2i_mistral(date, run: int = 0, *, cache_dir: str = ".",
 # See scripts/validation/: on the model levels the mixed-layer dtheta/dz becomes a
 # genuine measurement (~10 levels inside the mixed layer, vs ~2 on ICON-2I).
 
-ICON_EU_BASE = "https://opendata.dwd.de/weather/nwp/icon-eu/grib"
+# DWD moved its open NWP data (seen 2026-12-06) from ``weather/nwp/icon-eu/grib/HH/var/``
+# (bz2, regular 0.0625 deg lat/lon) to the ``v1`` tree below: one uncompressed GRIB2 per
+# field, on the model's *native unstructured* (icosahedral) grid, addressed as
+#   {base}/{VAR}/lvt1/150/lv1/{level}/r/{YYYY-MM-DDTHH:00}/s/PT{HHH}H00M.grib2  (model levels, HHL)
+#   {base}/{VAR}/r/{YYYY-MM-DDTHH:00}/s/PT{HHH}H00M.grib2                       (single level)
+# The old tree returns 404. Cell centres come from the CLAT/CLON fields (degrees); the
+# reader (:func:`pyflam_gui.core.pyroconv.read_icon_eu`) remaps them onto the regular grid
+# DWD used to publish, so downstream code is unchanged.
+ICON_EU_BASE = "https://opendata.dwd.de/weather/nwp/v1/m/icon-eu/p"
 
 # ICON-EU has 74 model levels; level 74 is the lowest (~10 m AGL). HHL is a *half*-level
 # height field, so the full level k needs half levels k and k+1 -- hence the +1 fetched below.
@@ -3440,54 +3448,54 @@ def fetch_icon_eu(date, run: int = 0, step: int = 0, *, cache_dir: str = ".",
     a day), ``step`` the forecast lead in hours. Downloads, for that step, each
     ``model_vars`` variable on every model level in ``levels`` (default the lowest 24,
     surface to ~4 km), the ``surface_vars`` single-level fields, the ``HHL`` half-level
-    heights and ``FR_LAND`` (both time-invariant). Files are bz2 on the server and are
-    stored decompressed in ``cache_dir``; anything already present is skipped unless
+    heights and ``FR_LAND`` (both time-invariant), all stored in ``cache_dir``; anything
+    already present is skipped unless
     ``force``. Returns ``{local_name: path}`` -- ``"{VAR}{level}"`` for model levels,
-    ``"HHL{level}"`` for the half-level heights, and the bare variable name otherwise.
+    ``"HHL{level}"`` for the half-level heights, and the bare variable name otherwise,
+    plus ``"CLAT"``/``"CLON"`` (cell-centre coordinates of the native grid).
 
-    One step is ~222 MB (36 levels x 5 vars). The daily hybrid product fetches 8 steps
-    per run (~1.6 GB), against ~2.6 GB for the ICON-2I product; ICON-EU serves one small
-    file per level/step rather than whole-domain blobs.
+    Files come from DWD's ``v1`` open-data tree (see :data:`ICON_EU_BASE`): uncompressed,
+    on the native unstructured grid (~1 MB per field). The server keeps roughly the last
+    day of runs. A file is written atomically (``.part`` then rename) so an interrupted
+    download is never mistaken for a cached one.
     """
-    import bz2
     import os
     import urllib.request
 
-    stamp = f"{date:%Y%m%d}{int(run):02d}"
+    run_iso = f"{date:%Y-%m-%d}T{int(run):02d}%3A00"
+    lead = f"PT{int(step):03d}H00M.grib2"
+    const = "PT000H00M.grib2"                         # time-invariant fields live at step 0
     os.makedirs(cache_dir, exist_ok=True)
 
     def grab(url, dst):
         if force or not os.path.exists(dst) or os.path.getsize(dst) == 0:
-            tmp, _ = urllib.request.urlretrieve(url)        # raises on HTTP error
-            with open(tmp, "rb") as f:
-                raw = bz2.decompress(f.read())
-            os.remove(tmp)
-            with open(dst, "wb") as f:
-                f.write(raw)
+            part = dst + ".part"
+            urllib.request.urlretrieve(url, part)       # raises on HTTP error
+            os.replace(part, dst)
+
+    def ml_url(var, lev, s):
+        return f"{base_url}/{var}/lvt1/150/lv1/{lev}/r/{run_iso}/s/{s}"
+
+    def sl_url(var, s):
+        return f"{base_url}/{var}/r/{run_iso}/s/{s}"
 
     out = {}
-    ml = f"{base_url}/{int(run):02d}"
     for var in model_vars:
         for lev in levels:
-            fn = (f"icon-eu_europe_regular-lat-lon_model-level_{stamp}_"
-                  f"{int(step):03d}_{lev}_{var}.grib2")
             dst = os.path.join(cache_dir, f"{var}{lev}.grib2")
-            grab(f"{ml}/{var.lower()}/{fn}.bz2", dst)
+            grab(ml_url(var, lev, lead), dst)
             out[f"{var}{lev}"] = dst
     # HHL half levels: full level k lies between half levels k and k+1.
     for lev in tuple(levels) + (max(levels) + 1,):
-        fn = f"icon-eu_europe_regular-lat-lon_time-invariant_{stamp}_{lev}_HHL.grib2"
         dst = os.path.join(cache_dir, f"HHL{lev}.grib2")
-        grab(f"{ml}/hhl/{fn}.bz2", dst)
+        grab(ml_url("HHL", lev, const), dst)
         out[f"HHL{lev}"] = dst
     for var in surface_vars:
-        fn = (f"icon-eu_europe_regular-lat-lon_single-level_{stamp}_"
-              f"{int(step):03d}_{var}.grib2")
         dst = os.path.join(cache_dir, f"{var}.grib2")
-        grab(f"{ml}/{var.lower()}/{fn}.bz2", dst)
+        grab(sl_url(var, lead), dst)
         out[var] = dst
-    fn = f"icon-eu_europe_regular-lat-lon_time-invariant_{stamp}_FR_LAND.grib2"
-    dst = os.path.join(cache_dir, "FR_LAND.grib2")
-    grab(f"{ml}/fr_land/{fn}.bz2", dst)
-    out["FR_LAND"] = dst
+    for var in ("FR_LAND", "CLAT", "CLON"):
+        dst = os.path.join(cache_dir, f"{var}.grib2")
+        grab(sl_url(var, const), dst)
+        out[var] = dst
     return out
