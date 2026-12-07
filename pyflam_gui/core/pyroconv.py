@@ -802,6 +802,71 @@ def _open_iconeu(path, bbox):
     return d[v]
 
 
+# Since DWD's 2026 open-data move (see pyflam.atmosphere.ICON_EU_BASE) ICON-EU is served
+# on its native unstructured grid. It is remapped here, nearest-neighbour, onto the same
+# regular 0.0625 deg grid DWD used to publish (origin 29.5 N / 23.5 W), so every consumer
+# (iconeu_diagnostics, regrid_diagnostics, the daily product) sees the layout it always did.
+# Nearest-neighbour keeps every value an actual model value (no smoothing of inversions).
+ICONEU_REGULAR_RES = 0.0625
+ICONEU_REGULAR_ORIGIN = (29.5, -23.5)          # (lat, lon) of the old regular grid's corner
+
+
+def _grib_values(path):
+    """All values of the first message of a GRIB file, as a float 1-D array."""
+    import eccodes
+    with open(path, "rb") as f:
+        h = eccodes.codes_grib_new_from_file(f)
+        if h is None:
+            raise ValueError(f"no GRIB message in {path}")
+        try:
+            return np.asarray(eccodes.codes_get_values(h), float)
+        finally:
+            eccodes.codes_release(h)
+
+
+def regular_axes_for_bbox(bbox, res=ICONEU_REGULAR_RES, origin=ICONEU_REGULAR_ORIGIN):
+    """1-D ascending ``lat``/``lon`` axes of the regular grid that cover ``bbox`` (n, w, s, e).
+
+    Nodes sit on ``origin + k*res``, i.e. exactly where DWD's regular ICON-EU product put
+    them, and the bbox is inclusive (as the old ``.sel(slice)`` subset was).
+    """
+    n, w, s, e = bbox
+    lat0, lon0 = origin
+    eps = 1e-9
+    k = np.arange(np.ceil((s - lat0) / res - eps), np.floor((n - lat0) / res + eps) + 1)
+    j = np.arange(np.ceil((w - lon0) / res - eps), np.floor((e - lon0) / res + eps) + 1)
+    return lat0 + k * res, lon0 + j * res
+
+
+def unstructured_nearest_index(clat, clon, lat, lon, *, max_dist_deg=None):
+    """Index of the nearest native cell for every node of the ``lat`` x ``lon`` grid.
+
+    Distances are chordal on the unit sphere (no dateline/pole artefacts). Nodes farther
+    than ``max_dist_deg`` from any cell (outside the model domain) get index -1. Returns
+    an int array of shape ``(len(lat), len(lon))``.
+    """
+    from scipy.spatial import cKDTree
+
+    def xyz(la, lo):
+        la, lo = np.radians(la), np.radians(lo)
+        return np.stack([np.cos(la) * np.cos(lo), np.cos(la) * np.sin(lo), np.sin(la)], -1)
+
+    clat, clon = np.asarray(clat, float), np.asarray(clon, float)
+    if np.nanmax(np.abs(clat)) <= np.pi / 2 + 1e-6 and np.nanmax(np.abs(clon)) <= 2 * np.pi + 1e-6:
+        clat, clon = np.degrees(clat), np.degrees(clon)       # radians on some products
+    LO, LA = np.meshgrid(lon, lat)
+    dist, idx = cKDTree(xyz(clat, clon)).query(xyz(LA.ravel(), LO.ravel()))
+    if max_dist_deg is not None:
+        idx = np.where(dist <= 2 * np.sin(np.radians(max_dist_deg) / 2), idx, -1)
+    return idx.reshape(LA.shape)
+
+
+def _remap(values, idx):
+    """Gather native-grid ``values`` at ``idx`` (from unstructured_nearest_index); -1 -> nan."""
+    out = np.asarray(values, float)[np.clip(idx, 0, None)]
+    return np.where(idx >= 0, out, np.nan)
+
+
 def read_icon_eu(files, bbox, levels):
     """Read an ICON-EU model-level column stack for an AOI.
 
@@ -811,27 +876,38 @@ def read_icon_eu(files, bbox, levels):
     levels (full level k = mean of half levels k and k+1, minus the surface height).
     Returns a dict with 1-D ``lat``/``lon``, level-major ``(nlev, ny, nx)`` stacks
     ``z``/``T``/``QV``/``P``/``U``/``V``, and the 2-D surface fields.
+
+    Native-grid files (the current DWD feed, recognised by ``CLAT``/``CLON`` in
+    ``files``) are remapped nearest-neighbour onto the old regular 0.0625 deg grid;
+    files from the old regular-lat-lon feed are read as before.
     """
-    n, w, s, e = bbox
-    half = {k: np.asarray(_open_iconeu(files[f"HHL{k}"], bbox).values, float)
-            for k in tuple(levels) + (max(levels) + 1,)}
+    if "CLAT" in files and "CLON" in files:
+        lat, lon = regular_axes_for_bbox(bbox)
+        idx = unstructured_nearest_index(_grib_values(files["CLAT"]),
+                                         _grib_values(files["CLON"]), lat, lon,
+                                         max_dist_deg=2 * ICONEU_REGULAR_RES)
+
+        def field(name):
+            return _remap(_grib_values(files[name]), idx)
+    else:
+        ref = _open_iconeu(files["T_2M"], bbox)
+        lat, lon = ref["latitude"].values, ref["longitude"].values
+
+        def field(name):
+            return np.asarray(_open_iconeu(files[name], bbox).values, float)
+
+    half = {k: field(f"HHL{k}") for k in tuple(levels) + (max(levels) + 1,)}
     orog = half[max(levels) + 1]                        # HHL at the surface half level
     z = np.stack([0.5 * (half[k] + half[k + 1]) - orog for k in levels])
 
     def stack(var):
-        return np.stack([np.asarray(_open_iconeu(files[f"{var}{k}"], bbox).values, float)
-                         for k in levels])
+        return np.stack([field(f"{var}{k}") for k in levels])
 
-    ref = _open_iconeu(files["T_2M"], bbox)
     return dict(
-        lat=ref["latitude"].values, lon=ref["longitude"].values, levels=tuple(levels),
+        lat=lat, lon=lon, levels=tuple(levels),
         z=z, T=stack("T"), QV=stack("QV"), P=stack("P"), U=stack("U"), V=stack("V"),
-        T2m=np.asarray(_open_iconeu(files["T_2M"], bbox).values, float),
-        Td2m=np.asarray(_open_iconeu(files["TD_2M"], bbox).values, float),
-        PS=np.asarray(_open_iconeu(files["PS"], bbox).values, float),
-        U10=np.asarray(_open_iconeu(files["U_10M"], bbox).values, float),
-        V10=np.asarray(_open_iconeu(files["V_10M"], bbox).values, float),
-        frland=np.asarray(_open_iconeu(files["FR_LAND"], bbox).values, float),
+        T2m=field("T_2M"), Td2m=field("TD_2M"), PS=field("PS"),
+        U10=field("U_10M"), V10=field("V_10M"), frland=field("FR_LAND"),
         orog=orog)
 
 
