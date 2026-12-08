@@ -45,7 +45,7 @@ def test_case_files_geometry_and_profiles(tmp_path):
     for f in ("0/U", "0/T", "0/p", "0/p_rgh", "0/k", "0/nut", "0/alphat", "0/smoke",
               "constant/polyMesh/points", "constant/thermophysicalProperties",
               "constant/turbulenceProperties", "constant/fvOptions", "constant/g",
-              "system/controlDict", "system/fvSchemes", "system/fvSolution", "system/topoSetDict"):
+              "system/controlDict", "system/fvSchemes", "system/fvSolution", "constant/polyMesh/cellZones"):
         assert (tmp_path / f).exists(), f
     assert (c.nx, c.ny, c.nz) == (30, 20, 30)
     assert c.frame_deg == pytest.approx(math.degrees(math.atan2(4, 3)))
@@ -62,6 +62,8 @@ def test_case_files_geometry_and_profiles(tmp_path):
     (x0, y0, _), (x1, y1, _) = c.fire_box
     assert (x0 + x1) / 2 == pytest.approx(750) and y1 - y0 == pytest.approx(400)
     assert x1 - x0 == pytest.approx(100)              # 20 m depth widened to one cell
+    zones = (tmp_path / "constant" / "polyMesh" / "cellZones").read_text()
+    assert "cellLabels List<label> 4" in zones and not c.terrain      # 1 x 4 cells, first layer
 
 
 def test_reader_handles_ascii_lists(tmp_path):
@@ -80,7 +82,7 @@ def test_tiny_run_balanced_ambient_and_a_rising_plume(tmp_path):
     quiet = P.write_plume_case(str(tmp_path / "quiet"), stable_sounding(), small_cfg(power_w=0.0))
     fire = P.write_plume_case(str(tmp_path / "fire"), stable_sounding(), small_cfg(end_time=360))
     for c in (quiet, fire):
-        foam_run(c.case_dir, "topoSet > log.topoSet 2>&1 && buoyantPimpleFoam > log.solver 2>&1", openfoam=of)
+        foam_run(c.case_dir, "buoyantPimpleFoam > log.solver 2>&1", openfoam=of)
     q = P.analyse(quiet)
     assert max(q["wMax"]) < 1.0 and max(q["thetaMax"]) < 0.3
     f = P.analyse(fire)
@@ -88,3 +90,73 @@ def test_tiny_run_balanced_ambient_and_a_rising_plume(tmp_path):
     assert 150 < f["plumeTopTracer"][-1] < 2000
     assert f["plumeTopCriterion"] == "tracer" and "section" in f
     assert len(f["section"]["w"]) == fire.nz and len(f["section"]["w"][0]) == fire.nx
+
+
+def hill(ny=20, nx=30, dx=100.0, height=300.0, x0=750.0):
+    """A Gaussian ridge across the domain, peaking under the fire at x = x0."""
+    x = (np.arange(nx) + 0.5) * dx
+    return np.tile(height * np.exp(-((x - x0) / 400.0) ** 2), (ny, 1))
+
+
+def test_terrain_case_uses_each_cell_height_and_puts_the_fire_on_the_ground(tmp_path):
+    s = stable_sounding()
+    elev = hill()
+    c = P.write_plume_case(str(tmp_path), s, small_cfg(), elevation=elev)
+    assert c.terrain and c.fire_ground > 250                     # fire on the ridge top
+    n = c.nx * c.ny * c.nz
+    T = P.read_internal(str(tmp_path / "0" / "T"), n).reshape(c.nz, c.ny, c.nx)
+    # a cell on the ridge and one in the plain at the same layer index: different heights,
+    # each with the sounding's temperature at its own height
+    for i in (7, 0):
+        np.testing.assert_allclose(T[0, 5, i], s.at([c.zc[0, 5, i]])[0], rtol=1e-5)
+    assert c.zc[0, 5, 7] - c.zc[0, 5, 0] > 200
+    # heights of the fire column are measured from the fire ground
+    assert 0 < c.cell_z[0] < 60
+    # the mesh's ground follows the given elevation (node-averaged, so smoothed a bit)
+    assert np.ptp(c.ground) > 200
+    with pytest.raises(ValueError):
+        P.write_plume_case(str(tmp_path / "bad"), s, small_cfg(), elevation=elev - 500)   # below datum
+    with pytest.raises(ValueError):
+        P.write_plume_case(str(tmp_path / "bad2"), s, small_cfg(), elevation=np.zeros((3, 3)))
+
+
+def test_load_case_round_trip(tmp_path):
+    c = P.write_plume_case(str(tmp_path), stable_sounding(), small_cfg(), elevation=hill())
+    d = P.load_case(str(tmp_path))
+    np.testing.assert_allclose(d.zc, c.zc)
+    assert d.fire_ij == c.fire_ij and d.fire_ground == pytest.approx(c.fire_ground)
+    np.testing.assert_allclose(d.ambient()[0], c.ambient()[0])
+
+
+@pytest.mark.skipif(find_openfoam() is None, reason="OpenFOAM not installed")
+def test_tiny_run_over_a_ridge(tmp_path):
+    """Fire on a ridge: the ambient stays quiet without fire, the plume rises with one."""
+    of = find_openfoam()
+    quiet = P.write_plume_case(str(tmp_path / "q"), stable_sounding(), small_cfg(power_w=0.0), elevation=hill())
+    fire = P.write_plume_case(str(tmp_path / "f"), stable_sounding(), small_cfg(end_time=360), elevation=hill())
+    for c in (quiet, fire):
+        foam_run(c.case_dir, "buoyantPimpleFoam > log.solver 2>&1", openfoam=of)
+    q = P.analyse(quiet)
+    # no fire: the only vertical motion is the flow lifted by the ridge, w ~ U * slope
+    slope = np.abs(np.diff(hill()[0])).max() / 100.0
+    assert max(q["wMax"]) < 1.5 * 5.0 * slope
+    f = P.analyse(fire)
+    assert f["terrain"] and f["terrainRelief"] > 200
+    assert 150 < f["plumeTopTracer"][-1] < 2000
+    assert len(f["section"]["zGrid"]) == fire.nz and len(f["section"]["ground"]) == fire.nx
+
+
+def test_terrain_mesh_has_a_flat_top_and_flat_cases_are_unchanged(tmp_path):
+    c = P.write_plume_case(str(tmp_path / "t"), stable_sounding(), small_cfg(), elevation=hill())
+    from pyflam.cfd.plume import read_internal  # noqa: F401  (module import check)
+    pts = open(tmp_path / "t" / "constant" / "polyMesh" / "points").read()
+    z = np.array([float(l.strip("()").split()[2]) for l in pts.splitlines() if l.startswith("(") and l.count(" ") == 2])
+    nzp = c.nz + 1
+    top = z.reshape(nzp, c.ny + 1, c.nx + 1)[-1]
+    assert np.ptp(top) < 1e-3                          # horizontal lid
+    assert top.max() == pytest.approx(c.ground.max() + small_cfg().domain_z, abs=50)
+    fv = (tmp_path / "t" / "system" / "fvSolution").read_text()
+    assert "nNonOrthogonalCorrectors 1" in fv and "momentumPredictor no" in fv and "nCorrectors     3" in fv
+    flat = P.write_plume_case(str(tmp_path / "f"), stable_sounding(), small_cfg())
+    assert "nNonOrthogonalCorrectors 0" in (tmp_path / "f" / "system" / "fvSolution").read_text()
+    assert "writeControl    writeTime" in (tmp_path / "f" / "system" / "controlDict").read_text()
