@@ -1,8 +1,9 @@
 # pyflam 0.1.x: previous version
 
 This branch keeps pyflam **as it was on `main` before 8 December 2026**: release
-[v0.1.3](https://github.com/crifod/pyflam/releases/tag/v0.1.3) (2 July 2026), plus
-the version bump that opened the 0.2.0 development cycle (`0.2.0.dev0`, commit `f3fd8f0`).
+[v0.1.3](https://github.com/crifod/pyflam/releases/tag/v0.1.3) (2 July 2026), with the
+version set to `0.1.4.dev0` (the code is that of `main` at commit `f3fd8f0`, which had
+already opened the 0.2.0 development cycle and identified itself as `0.2.0.dev0`).
 
 On 8 December 2026 `main` moved to the 0.2 line by merging
 [PR #20](https://github.com/crifod/pyflam/pull/20) (`feat/fire-weather-fwi-pipeline`,
