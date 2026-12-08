@@ -146,6 +146,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Version strings agree.** v0.2.0 set `pyproject.toml` to 0.2.0 but left `pyflam.__version__` and `pyflam_gui.__version__` at 0.2.0.dev0. Main is now 0.3.0.dev0 in all three, and `tests/test_version.py` keeps them equal.
+
 - **The Fire Weather Preview treated every cell as sea level.** `pyroconv.classify` computed
   the surface potential temperature as `theta_kelvin(T2m, 1000.0)`, so over terrain θ_sfc was
   too cold by the Exner factor: 4.4 / 9.1 / 14.2 K on 950 / 900 / 850 hPa surfaces. That adds
