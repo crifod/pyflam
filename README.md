@@ -1,5 +1,7 @@
 # pyflam
 
+> **Previous version (0.1.x).** This branch preserves pyflam before the 0.2 line was merged into `main` on 8 December 2026. Read [PREVIOUS_VERSION.md](PREVIOUS_VERSION.md); for current pyflam use `main`.
+
 [![CI](https://github.com/crifod/pyflam/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/crifod/pyflam/actions/workflows/ci.yml?query=branch%3Amain)
 [![codecov](https://img.shields.io/codecov/c/github/crifod/pyflam/main?logo=codecov)](https://codecov.io/gh/crifod/pyflam)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
